@@ -18,9 +18,15 @@ Locally:
 python3 main.py <input.in> [<output.out>]
 ```
 
-No network, no third-party packages, no randomness. Runtime is ~50 ms
-per snapshot (cap is 2000 ms). Output is deterministic: two runs write
-byte-identical files.
+Under the kit's process driver (`grade-local --driver process`) the input
+and output directories come from the `MAKEFUN_INPUT_DIR` /
+`MAKEFUN_OUTPUT_DIR` environment variables instead of the literal
+`/input` / `/output` mounts the Docker sandbox provides; the program
+reads those variables with a fallback to `/input` and `/output`, so the
+same file works in both sandboxes. No network, no third-party packages,
+no randomness. Runtime is ~50 ms per snapshot (cap is 2000 ms). Output
+is deterministic: two runs write byte-identical files (sha256-verified
+on all 13 practice cases).
 
 ## Method
 
@@ -43,7 +49,7 @@ total, `visits + 30 * L * exp(R)`:
   cannot inflate it.
 - `R` is the expected log growth of the daily rate. For mature games
   it follows the log-linear slope of daily visits since release
-  (fitted: `R ≈ -0.25 + 8.5 * slope`), plus a staying-power term from
+  (fitted: `R ≈ -0.25 + 10 * slope`), plus a staying-power term from
   the favorites share and session length
   (`15 * (fav - 0.05) + 0.7 * (session - 13) / 10`, capped to ±1).
   New launches (≤ 6 days old) have too little history for a slope, so
@@ -52,40 +58,52 @@ total, `visits + 30 * L * exp(R)`:
   that collapse.
 - **Spikes never break out**: 0 of 227 spiked mature games in the
   practice set did. A game whose biggest day in the last week exceeds
-  2.5x the week's median gets `R -= 3`. This also removes decaying
-  spikes, which otherwise fake growth through a level shift.
+  2.5x the week's median gets `R -= 3`.
+- **Decaying multi-day spikes** escape that check: several big days in
+  a row inflate the week's median, so no single day looks 2.5x the
+  median, while the log-linear slope still reads the step-up as growth.
+  They are caught separately — the peak towers over the week before
+  it (over 2.5x its median), the peak is not in the last two days, and
+  the last day has already fallen below 60% of the peak — and get the
+  same `R -= 3`. In the practice set this flag fires only on games
+  that do not break out.
 
 Games are ranked by projected total, highest first, ties broken by id.
 
 ## Results on the public examples
 
-Scored with the DCG formula from the competition rules (independent
-re-implementation; the kit's own scorer was not executed on this VM
-because the run hit a system execution-risk interception — see note
-below):
+Scored with the kit's own checker
+(`examples/reference/checker/pack/main.ts`), DCG formula from the
+competition rules:
 
 | case | score | bar | | case | score | bar |
 |------|-------|-----|-|------|-------|-----|
 | ex1  | 1.000 | 1.0 | | p07  | 0.711 | 0.4 |
-| p01  | 0.613 | 0.4 | | p08  | 0.863 | 0.4 |
-| p02  | 0.613 | 0.4 | | p09  | 0.745 | 0.4 |
+| p01  | 0.613 | 0.4 | | p08  | 0.864 | 0.4 |
+| p02  | 0.613 | 0.4 | | p09  | 0.741 | 0.4 |
 | p03  | 0.765 | 0.4 | | p10  | 1.000 | 0.4 |
-| p04  | 0.410 | 0.4 | | p11  | 1.000 | 0.4 |
-| p05  | 0.624 | 0.4 | | p12  | 1.000 | 0.4 |
+| p04  | 0.528 | 0.4 | | p11  | 1.000 | 0.4 |
+| p05  | 0.601 | 0.4 | | p12  | 1.000 | 0.4 |
 | p06  | 0.598 | 0.4 | | | | |
 
-Practice mean **0.745**, **12/12** cases pass the 0.4 bar; ex1 outputs
-exactly `{"ranked":["g114"]}`. Every case was run twice with
-byte-identical output (sha256 match), no errors, no timeouts.
+Practice mean **0.753**, **12/12** cases pass the 0.4 bar; ex1 outputs
+exactly `{"ranked":["g114"]}`. The kit's `grade-local --driver process`
+on the final code passes **13/13 checks, 100/100 points**, and its
+second execution reproduces the first byte for byte. Every case was
+also run twice directly with byte-identical output (sha256 match), no
+errors, no timeouts.
 
-Note on verification: the kit's `grade-local` / scorer path was not run
-here — an execution-risk interception on this VM blocks executing the
-kit's own code, so verification used the program itself plus an
-independent scorer re-implemented from the rules' documented formula.
-The parent agent can re-run the kit scorer before submitting.
+Revision history of this file's numbers: the pre-revision program
+scored a 0.745 practice mean (p04 0.410). Adding the decaying-spike
+rule moved p04 to 0.420 (mean 0.746); raising the slope weight from
+8.5 to 10 moved p04 to 0.528 (mean 0.753). The weakest remaining
+cases, p01/p02 (0.613), miss a young launch each whose breakout is
+carried by only 3-4 days of history, and p06 (0.598) misses two games
+that are flat at the snapshot and only start rising afterwards, which
+nothing in the snapshot shows.
 
 ## Files
 
-- `main.py` — the program (pure stdlib, ~10 KB)
+- `main.py` — the program (pure stdlib, ~12 KB)
 - `README.md` — this file
 - `LICENSE`, `.makefun/owner.json` — unchanged

@@ -6,6 +6,9 @@ Reads one snapshot (JSON) and writes the ranked shortlist of eligible games
 
 Usage (as graded):  python3 main.py
     reads the single *.in file in /input, writes /output/<id>.out.
+    (Under the kit's process driver the input/output directories come from
+    the MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR environment variables,
+    which fall back to /input and /output under the Docker sandbox.)
 Local testing:     python3 main.py <input.in> [<output.out>]
 
 Pure Python 3.13 standard library, no network, fully deterministic
@@ -34,7 +37,7 @@ How it works
         slope of daily visits over the days since release (a steady
         grower at +0.15/day roughly quadruples its daily rate; a fading
         game shrinks).  Fitted on the practice snapshots, R ~= -0.25 +
-        8.5 * slope, plus a quality term.
+        10 * slope, plus a quality term.
       - staying power: a game's favorites share and session length show,
         noisily, whether its growth lasts.  The quality term is
         15 * (fav_share - 0.05) + 0.7 * (session_min - 13) / 10, capped
@@ -44,6 +47,13 @@ How it works
         is over 2.5x the week's median gets R -= 3, effectively removing
         it from the shortlist.  This also kills decaying spikes, which
         otherwise masquerade as growth through a level shift.
+      - a multi-day spike that is already decaying escapes that check:
+        several big days in a row inflate the week's median, so no single
+        day looks 2.5x the median.  It is caught separately: the peak
+        towers over the week before it (over 2.5x its median), the peak
+        is not in the last two days, and the last day has fallen below
+        60% of the peak.  Such a game gets R -= 3 as well.  In the
+        practice set this flag fires only on non-breakouts.
       - new launches (released within 6 days) have too little history for
         a slope to mean anything, so their R is a base level plus the
         quality term and a small slope contribution; what matters is the
@@ -53,10 +63,10 @@ How it works
 3.  Ranking.  Games are ranked by projected 30-day total, highest first.
     The shortlist is the top-k for the week's kind.
 
-Tuned on the 12 public practice snapshots: mean score 0.745, all 12 pass
+Tuned on the 12 public practice snapshots: mean score 0.753, all 12 pass
 the 0.4 bar, and the brief's example reproduces {"ranked": ["g114"]}
-exactly.  Scores were computed with an independent re-implementation of
-the DCG formula in the competition rules.
+exactly.  Scores were computed with the kit's own checker
+(examples/reference/checker/pack/main.ts) on the kit's practice cases.
 """
 
 import json
@@ -78,7 +88,7 @@ K_VIRAL = 10
 
 # Projection coefficients (tuned on the practice snapshots).
 BASE_MATURE = -0.25   # intercept of R for mature games
-B_SLOPE = 8.5         # R grows with the log-linear daily slope
+B_SLOPE = 10.0        # R grows with the log-linear daily slope
 B_FAV = 15.0          # quality: favorites share above 0.05
 B_SESS = 0.7          # quality: session minutes above 13, per 10 min
 QUALITY_CAP = 1.0     # quality term is capped to [-1, +1]
@@ -91,6 +101,14 @@ YOUNG_VHI_PEN = -1.5
 YOUNG_AGE = 6
 SPIKE_THRESH = 2.5    # peak day over this multiple of the weekly median
 SPIKE_PEN = 3.0       # log penalty for a spiked game
+DECAY_SPIKE_RATIO = 2.5  # decaying spike: peak over this multiple of
+                         # the median of the week before the last one
+DECAY_SPIKE_PEN = 3.0    # log penalty for a decaying multi-day spike
+
+# Where the graded run mounts the case (Docker sandbox: /input, /output;
+# kit process driver: MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR).
+INPUT_DIR = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+OUTPUT_DIR = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
 
 
 def median(values):
@@ -188,6 +206,20 @@ def project(game, drift):
         spike = 0.0
         if med7 > 0 and tail7 and max(tail7) > SPIKE_THRESH * med7:
             spike = SPIKE_PEN
+        # A multi-day spike already decaying: several big days inflate
+        # the week's median, so the check above cannot see it.  Compare
+        # the peak against the week before instead: a peak towering
+        # over that week, not in the last two days, with the last day
+        # already fallen well below the peak, is a fading spike, not
+        # growth, so it gets the same penalty.
+        if len(active) >= 10:
+            prior = active[-14:-7]
+            if prior:
+                peak = max(tail7)
+                peak_pos = tail7.index(peak)
+                if (peak > DECAY_SPIKE_RATIO * median(prior)
+                        and peak_pos <= 4 and tail7[-1] < 0.6 * peak):
+                    spike += DECAY_SPIKE_PEN
         r = BASE_MATURE + B_SLOPE * slope + quality - spike
 
     return visits + FORECAST_DAYS * level * math.exp(r)
@@ -233,7 +265,7 @@ def main(argv):
         in_path = argv[1]
         out_path = argv[2] if len(argv) >= 3 else None
     else:
-        found = find_case_files("/input")
+        found = find_case_files(INPUT_DIR)
         if not found:
             return 0
         in_path = found[0]
@@ -241,7 +273,7 @@ def main(argv):
     if out_path is None:
         base = os.path.basename(in_path)
         stem = base[:-3] if base.endswith(".in") else base
-        out_path = os.path.join("/output", stem + ".out")
+        out_path = os.path.join(OUTPUT_DIR, stem + ".out")
 
     ranked = []
     try:
